@@ -20,6 +20,7 @@ import keys
 import modpack
 import report
 import saves
+import session
 import social
 import transfer
 import update
@@ -323,6 +324,10 @@ class Bridge:
         self.saves = saves.Saves(savedir)
         self.guarding = False
         self.last_guard = 0.0
+        self.guard_due = None   # "on" or "off" that a locked file stopped, tried again
+        self.session = None     # session.Session, set by main
+        self.in_pending = []    # lines for Lua while in.log could not be opened
+        self.trim_due = None
         self.outgoing = []
         self.copies = copies.Copies(self)
         self.leave_by = None    # the session is over, but a copy of the world is on its way
@@ -345,15 +350,26 @@ class Bridge:
         self.outgoing.append(Outgoing(None, name, data))
 
     def to_lua(self, lines):
-        with open(self.in_path, "ab") as f:
-            f.write(b"".join(line + b"\n" for line in lines))
+        waiting = bool(self.in_pending)
+        self.in_pending.extend(lines)
+        try:
+            with open(self.in_path, "ab") as f:
+                f.write(b"".join(line + b"\n" for line in self.in_pending))
+            self.in_pending = []
+        except OSError as e:
+            # Held by another program (a virus scanner, a backup): sent at the next step.
+            if not waiting:
+                print(f"coopnet: in.log gick inte att skriva, försöker igen: {e}", flush=True)
 
     def read_lua(self):
         # The size comes from an open handle: os.path.getsize reads the
         # directory entry, which Windows updates late while the game holds the
         # file open, and messages waited up to 2 s.
         if self.out_file is None:
-            self.out_file = open(self.out_path, "rb")
+            try:
+                self.out_file = open(self.out_path, "rb")
+            except OSError:
+                return []       # held by another program: read at the next step
         f = self.out_file
         size = f.seek(0, os.SEEK_END)
         if self.out_wait is not None:
@@ -395,8 +411,17 @@ class Bridge:
         _, _, gen, n = line.split(b"|")
         if gen == self.in_trimmed:
             return
-        self.in_trimmed = gen
-        n = int(n)
+        try:
+            self.drop_read(gen, int(n))
+        except OSError as e:
+            # Lua asks once and reads nothing more until it is done, so it is tried again.
+            if not self.trim_due:
+                print(f"coopnet: in.log gick inte att tömma, försöker igen: {e}", flush=True)
+            self.trim_due = line
+            return
+        self.in_trimmed, self.trim_due = gen, None
+
+    def drop_read(self, gen, n):
         with open(self.in_path, "rb") as f:
             if f.seek(0, os.SEEK_END) < n:
                 return
@@ -553,16 +578,35 @@ class Bridge:
                     self.guarding = False
                     print(f"coopnet: vakten kunde inte slås på: {e}", flush=True)
                     return [f"save|0|guardfail|{'disk' if disk_full(e) else 'other'}|{str(e).replace('|', '/')}"]
+                self.guard_due = None
             else:
-                self.saves.guard_check()
-                self.saves.guard_off()
+                self.guard_retry("off")
             return [f"save|0|guard|{args[1]}"]
         return [f"save|0|error|okänt kommando {cmd}"]
 
+    def guard_retry(self, what):
+        """Turns the guard on or off. A file the game or a virus scanner holds just then
+        stopped coopnet; now it is tried again every GUARD_EVERY."""
+        try:
+            if what == "on":
+                self.saves.guard_on()
+                self.guarding = True
+            else:
+                self.saves.guard_check()
+                self.saves.guard_off()
+            self.guard_due = None
+        except OSError as e:
+            if self.guard_due != what:
+                print(f"coopnet: vakten {what} väntar: {e}", flush=True)
+            self.guard_due = what
+
     def check_guard(self, now, lua_lines):
-        if not self.guarding or now - self.last_guard < GUARD_EVERY:
+        if not (self.guarding or self.guard_due) or now - self.last_guard < GUARD_EVERY:
             return
         self.last_guard = now
+        if self.guard_due:
+            self.guard_retry(self.guard_due)
+            return
         try:
             touched = self.saves.guard_check()
         except OSError as e:
@@ -572,6 +616,29 @@ class Bridge:
         if touched:
             print(f"coopnet: vakten återställde {touched}", flush=True)
             lua_lines.append(f"save|0|guarded|{len(touched)}".encode())
+
+    def state(self):
+        """What a coopnet started again needs to go on with (session.py)."""
+        lan = peer = None
+        if not self.leave_by:
+            if self.lan and self.game is self.lan:
+                lan = self.lan.state()
+            elif not isinstance(self.link, UdpLink):
+                peer = getattr(self.link, "peer", None)
+        copy = [self.copies.headers_only] if self.copies.wanted else None
+        return {"guard": self.guarding or self.guard_due == "on", "lan": lan, "steam": peer, "copy": copy}
+
+    def resume(self, state):
+        if state.get("guard"):
+            self.guard_retry("on")
+        if state.get("lan") and self.lan:
+            self.lan.resume(state["lan"])
+            self.game = self.lan
+        elif state.get("steam") and hasattr(self.link, "peer") and hasattr(self.link, "join"):
+            self.link.join(state["steam"])
+        if state.get("copy"):
+            self.copies.wanted, self.copies.headers_only = True, state["copy"][0]
+        print(f"coopnet: fortsätter sessionen: {state}", flush=True)
 
     def mod_command(self, args):
         """modpack|<cmd>|... from Lua; a guest says modpack|want first."""
@@ -736,10 +803,14 @@ class Bridge:
 
     def step(self):
         now = time.monotonic()
+        if self.trim_due:
+            self.trim_in(self.trim_due)
+        if self.in_pending:
+            self.to_lua([])
         for line in self.read_lua():
             try:
                 self.from_lua(line)
-            except (ValueError, IndexError) as e:
+            except (OSError, ValueError, IndexError) as e:
                 print(f"coopnet: rad från moden hoppades över ({e}): {line[:80]!r}", flush=True)
         lua_lines = []
         if self.game is not self.link:
@@ -778,6 +849,8 @@ class Bridge:
         if lua_lines:
             self.to_lua(lua_lines)
         self.link.tick()
+        if self.session:
+            self.session.note(self.state())
 
 
 def finish_copies(bridge, game_back):
@@ -823,13 +896,22 @@ def main():
             sys.stdout = sys.stderr = open(log_path, "w", encoding="utf-8", buffering=1)
         except OSError:
             pass  # held by a coopnet that has not quit yet; the log is a help, not a need
+    game, pid = None, args.gamepid
     try:
-        game = open_game(args.gamepid)
+        pid = pid or find_game_pid()
+        game = open_game(pid) if pid else None
     except (OSError, ValueError, IndexError):
-        game = None
+        pass
     with open(os.path.join(args.dir, "coopnet.pid"), "w") as f:
         f.write(str(os.getpid()))
-    leftover = saves.Saves(args.savedir).recover_leftover() if os.path.isdir(args.savedir) else []
+    resumed = session.load(args.dir, pid)
+    leftover, locked = [], False
+    if os.path.isdir(args.savedir) and not (resumed and resumed.get("guard")):
+        try:
+            leftover = saves.Saves(args.savedir).recover_leftover()
+        except OSError as e:
+            locked = True
+            print(f"coopnet: förra sessionens filer är låsta, försöker igen: {e}", flush=True)
     if leftover:
         print(f"coopnet: återställde singleplayer-filer från förra sessionen: {leftover}", flush=True)
     if args.udp:
@@ -849,6 +931,11 @@ def main():
         lan_link = None
         print(f"coopnet: LAN saknas: {e}", flush=True)
     bridge = Bridge(args.dir, link, args.savedir, lan=lan_link)
+    if locked:
+        bridge.guard_due = "off"
+    if resumed:
+        bridge.resume(resumed)
+    bridge.session = session.Session(args.dir, pid)
     bridge.to_lua(link.hello_lines())
     try:
         if report.recover_unsaved(bridge.reporter.paths):
@@ -878,6 +965,8 @@ def main():
             write_pulse(os.path.join(args.dir, "coopnet.alive"))
             gone = (args.gamepid and not process_alive(args.gamepid)) or (args.watchgame and not game_alive())
             if gone:
+                bridge.session.clear()
+                bridge.session = None
                 code = game_exit_code(game) if game else None
                 r = bridge.reporter
                 try:
@@ -886,7 +975,7 @@ def main():
                     print(f"coopnet: sessionen sparad i {r.paths.last_dir} (krasch: {'ja' if info['crashed'] else 'nej'}, exitkod {code})", flush=True)
                 except OSError as e:
                     print(f"coopnet: sessionen gick inte att spara: {e}", flush=True)
-                bridge.saves.recover_leftover()
+                bridge.guard_retry("off")
                 finish_copies(bridge, lambda: args.watchgame and find_game_pid() is not None)
                 # A game started again meanwhile needs a coopnet of its own.
                 release_dir(claim)

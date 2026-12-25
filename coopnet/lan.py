@@ -74,6 +74,17 @@ class LanLink:
         self.hosting = None
         self.peer = (ip, int(port))
 
+    def state(self):
+        """The link as JSON can hold it, for a coopnet started again (session.py)."""
+        return {"port": self.port(), "hosting": self.hosting and list(self.hosting), "peer": self.peer and list(self.peer)}
+
+    def resume(self, state):
+        # The same port, or the other player's coopnet takes this for a stranger.
+        self._bind(state["port"])
+        self.hosting = tuple(state["hosting"]) if state["hosting"] else None
+        self.peer = tuple(state["peer"]) if state["peer"] else None
+        self.peer_heard = time.monotonic()
+
     def leave(self):
         self.hosting = None
         self.peer = None
