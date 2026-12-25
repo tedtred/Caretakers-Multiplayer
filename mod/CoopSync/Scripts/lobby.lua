@@ -7,6 +7,11 @@ local T = require("text")
 local modsync = require("modsync")
 
 M.VERSION = "0.4"
+-- The release (0.2.93; release.lua is written by package.py, a source copy has none).
+-- VERSION above has stayed the same since the source was published, so two different
+-- releases met without a word, though both players need the same one.
+local okRelease, RELEASE = pcall(require, "release")
+if not okRelease then RELEASE = "dev" end
 -- The game autosaves after 5 min without a save (AutoSaveInterval, into the
 -- singleplayer slot). Saving every 4 min to stay ahead stalled the game too often
 -- (user 2026-11-27): every 10 min now, with the game's interval set to 15 in memory
@@ -240,14 +245,19 @@ local function readModList()
     return table.concat(mods, ",")
 end
 
-local function compareMods(theirs, theirVersion)
+-- theirRelease: nil from a release that does not send it yet.
+local function compareMods(theirs, theirVersion, theirRelease)
     local mine, other = {}, {}
     for e in readModList():gmatch("[^,]+") do mine[e] = true end
     for e in (theirs or ""):gmatch("[^,]+") do other[e] = true end
     local diff = {}
     for e in pairs(mine) do if not other[e] then diff[#diff + 1] = T("only_here", e) end end
     for e in pairs(other) do if not mine[e] then diff[#diff + 1] = T("only_there", e) end end
-    if theirVersion ~= M.VERSION then diff[#diff + 1] = T("version", M.VERSION, tostring(theirVersion)) end
+    if theirVersion ~= M.VERSION then
+        diff[#diff + 1] = T("version", M.VERSION, tostring(theirVersion))
+    elseif RELEASE ~= "dev" and theirRelease ~= "dev" and theirRelease ~= RELEASE then
+        diff[#diff + 1] = T("version", RELEASE, theirRelease or "?")
+    end
     table.sort(diff)
     M.modWarning = #diff > 0 and table.concat(diff, "; ") or nil
     if M.modWarning then log("moddar skiljer sig: %s", M.modWarning) end
@@ -942,7 +952,7 @@ function M.tick()
         lastHello = os.time()
         -- Repeated with every hello: coopnet may have started after the first one.
         if joinPeer ~= "udp" then net.send("steam", "join", joinPeer) end
-        net.send("hello", M.VERSION, readModList(), M.playerName)
+        net.send("hello", M.VERSION, readModList(), M.playerName, RELEASE)
     end
 
     if not (role and inWorldSince and os.time() - inWorldSince > 10) then return end
@@ -1010,9 +1020,9 @@ function M.handle(msg)
     elseif kind == "hello" then
         if role == "host" then
             sentSinceHello = false
-            compareMods(msg[4], msg[3])
+            compareMods(msg[4], msg[3], msg[6])
             M.peerName = msg[5] ~= "" and msg[5] or nil
-            net.send("welcome", M.VERSION, readModList(), M.playerName)
+            net.send("welcome", M.VERSION, readModList(), M.playerName, RELEASE)
             options.send()
             -- The mods come before the world: a world saved with a mod the
             -- guest does not have breaks there.
@@ -1025,7 +1035,7 @@ function M.handle(msg)
             joining = false
             M.peerName = msg[5] ~= "" and msg[5] or nil
             if joinPeer:match("^%d+$") and M.onJoinedHost then M.onJoinedHost(joinPeer) end
-            compareMods(msg[4], msg[3])
+            compareMods(msg[4], msg[3], msg[6])
             status("waiting")
         end
         return true
