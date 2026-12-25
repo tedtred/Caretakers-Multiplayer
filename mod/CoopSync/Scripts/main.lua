@@ -154,21 +154,34 @@ do
 end
 
 -- Since UE4SS 4 calls inside pcall failed silently for days (the hull never
--- found, pitch always 0; 2026-11-15..18). The first error of each pcall site
--- is logged; the global is replaced, so every module's pcall goes through here.
+-- found, pitch always 0; 2026-11-15..18). The first error of each kind at each
+-- pcall site is logged; the global is replaced, so every module's pcall goes
+-- through here. Two errors that differ only in their numbers (addresses,
+-- counts) are the same kind, and a site logs at most SITE_MAX kinds: a site
+-- that fails every tick must not fill the log.
 local rawPcall = pcall
-local pcallSeen, pcallLogged = {}, 0
-local function pcallDone(ok, ...)
-    if not ok and pcallLogged < 300 then
-        local info = debug and debug.getinfo(2, "Sl")
-        local site = info and ((info.short_src or "?"):match("[^/\\]+$") .. ":" .. tostring(info.currentline)) or "?"
-        if not pcallSeen[site] then
-            pcallSeen[site] = true
-            pcallLogged = pcallLogged + 1
-            rawPcall(log, "pcall-fel %s: %s", site, (tostring((...)):match("[^\n]*")))
+local pcallDone
+do
+    local errorLine = require("log").errorLine
+    local LOG_MAX, SITE_MAX = 300, 5
+    local sites, logged = {}, 0
+    pcallDone = function(ok, ...)
+        if not ok and logged < LOG_MAX then
+            local info = debug and debug.getinfo(2, "Sl")
+            local site = info and ((info.short_src or "?"):match("[^/\\]+$") .. ":" .. tostring(info.currentline)) or "?"
+            local s = sites[site]
+            if not s then s = { n = 0, seen = {} } sites[site] = s end
+            if s.n < SITE_MAX then
+                local why = errorLine((...))
+                local kind = why:gsub("0x%x+", "#"):gsub("%d+", "#")
+                if not s.seen[kind] then
+                    s.seen[kind], s.n, logged = true, s.n + 1, logged + 1
+                    rawPcall(log, "pcall-fel %s: %s", site, why)
+                end
+            end
         end
+        return ok, ...
     end
-    return ok, ...
 end
 function pcall(f, ...) return pcallDone(rawPcall(f, ...)) end
 
