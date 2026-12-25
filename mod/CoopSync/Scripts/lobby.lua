@@ -56,7 +56,12 @@ local function copyPrefix(n) local p = namePart(n) return (p ~= "" and p or "Hos
 local worldId, foreign, freshSlot = nil, false, nil
 local guestWaiting, sendState = false, nil   -- host: nil | "saving" | "sending"
 local sentSinceHello = false   -- host: the guest that said hello already has a world
-local saveRequestedAt = 0
+-- Host: the save made for the guest, and how often one has been tried for it. One the
+-- game had not written yet used to be sent anyway: coopnet found no file, and the guest
+-- waited for a world that never came.
+local guestSave
+local SEND_TRIES, SEND_RETRY = 3, 5
+local sendTries, sendAgainAt = 0, 0
 local joining, lastHello, joinPeer = false, 0, nil
 local rejoinPeer
 local hostWorld              -- the host's world name, sent before the world file
@@ -630,7 +635,7 @@ local function checkSave(sub)
     local okT, since = pcall(function() return sub:GetTimeSinceLastSave() end)
     local waited = os.clock() - w.at
     if okP and not pending and okT and since < waited + 0.5 and since < w.since then
-        saveWatch = nil
+        saveWatch, w.result = nil, "saved"
         log("sparat %s efter %.1f s", w.slot, waited - since)
         announce(w.name)
         if w.menu then M.saveResult = "saved" end
@@ -644,9 +649,11 @@ local function checkSave(sub)
         local ok, res = pcall(function() return sub:RequestSaveGame(w.slot) end)
         log("sparningen av %s kom inte (väntar %s), ber igen: %s", w.slot, tostring(pending), tostring(res))
         w.at, w.tries, w.since = os.clock(), w.tries + 1, okT and since or w.since
+        -- What happened until now is in the save asked for just now.
+        if w == guestSave then net.send("worldsnap") end
         return
     end
-    saveWatch = nil
+    saveWatch, w.result = nil, "failed"
     log("sparningen av %s skrevs aldrig", w.slot)
     if w.menu then M.saveResult = "failed" end
     if w.leave then M.leaveResult = "failed" end
@@ -742,8 +749,7 @@ function M.join(peer)
     status("joining")
 end
 
-local sendName                   -- the save made for the guest
-local function hostSend()
+local function hostSend(sendName)
     local path = coopDir() .. sendName .. ".sav"
     -- The guest loads this save, where everything carries its plain save id: the
     -- host's pairings and "made here" marks from before would name things the
@@ -754,6 +760,19 @@ local function hostSend()
     net.send("sendfile", path, CLIENT .. ".sav")
     sendState, sentSinceHello = "sending", true
     log("skickar världen %s till gästen", path)
+end
+
+-- The save for the guest was not written, or could not be read: another one is made in
+-- a while. After SEND_TRIES the guest is told, instead of waiting for ever.
+local function sendFailed(why)
+    sendState, guestSave, sentSinceHello = nil, nil, false
+    if sendTries < SEND_TRIES then
+        log("världen till gästen: %s, försöker igen om %d s (försök %d av %d)", why, SEND_RETRY, sendTries, SEND_TRIES)
+        guestWaiting, sendAgainAt = true, os.time() + SEND_RETRY
+        return
+    end
+    log("världen till gästen: %s, ger upp efter %d försök", why, sendTries)
+    net.send("worldfail")
 end
 
 -- Back on the title screen after a multiplayer world: the session is over.
@@ -797,6 +816,7 @@ local function leave()
     role, world, home, hostWorld, joinPeer, M.peerName, M.hostMode, hostCopy = nil, nil, nil, nil, nil, nil, nil, nil
     firstSave, saveWatch, M.saveResult, afterSave, M.leaveResult = false, nil, nil, nil, nil
     guestWaiting, sendState, wasInMp, onTitleSince, sentName, sentSinceHello = false, nil, false, nil, nil, false
+    guestSave, sendTries, sendAgainAt = nil, 0, 0
     followHost = false
     worldId, foreign, freshSlot = nil, false, nil
     if M.onLeave then M.onLeave() end
@@ -960,16 +980,27 @@ function M.tick()
         return
     end
 
-    if role == "host" and guestWaiting and not sendState then
+    -- Not while another save is being written: only one is watched at a time.
+    if role == "host" and guestWaiting and not sendState and not saveWatch and os.time() >= sendAgainAt then
         guestWaiting = false
-        sendState, saveRequestedAt = "saving", os.time()
+        sendState, sendTries = "saving", sendTries + 1
         lastSave = os.time()
-        sendName = nextSaveName()
         -- What happened before this moment is in the save the guest gets (main.lua).
         net.send("worldsnap")
-        requestSave(sub, sendName, " inför överföring")
-    elseif sendState == "saving" and os.time() - saveRequestedAt >= 1 and not sub:HasPendingSaveGame() then
-        hostSend()
+        if requestSave(sub, nextSaveName(), " inför överföring") then guestSave = saveWatch
+        else sendFailed("spelet sparade inte") end
+    elseif sendState == "saving" and guestSave then
+        if guestSave.result == "saved" then
+            local name = guestSave.name
+            guestSave = nil
+            hostSend(name)
+        elseif guestSave.result == "failed" then
+            sendFailed("sparningen skrevs aldrig")
+        elseif saveWatch ~= guestSave then
+            -- The player saved meanwhile, and that save is the one watched now.
+            sendTries = sendTries - 1
+            sendFailed("en annan sparning kom emellan")
+        end
     end
 
     -- Saving while a large world is still streaming in crashed the game.
@@ -1017,6 +1048,7 @@ function M.handle(msg)
             -- The mods come before the world: a world saved with a mod the
             -- guest does not have breaks there.
             modsync.hostHello()
+            if not sendState then sendTries, sendAgainAt = 0, 0 end
             if not sendState and modsync.guestReady() then guestWaiting = true end
         end
         return true
@@ -1073,7 +1105,15 @@ function M.handle(msg)
         return true
     elseif kind == "fileerror" then
         log("filfel: %s", msg[3])
-        sendState = nil
+        sendFailed("filen gick inte att läsa")
+        return true
+    elseif kind == "worldfail" then
+        -- Only while waiting for it: a guest already playing keeps its world.
+        if role == "guest" and M.canCancel() then
+            log("värden kunde inte spara världen åt oss")
+            M.cancelJoin()
+            status("error", "the host's game could not save the world. Try joining again")
+        end
         return true
     elseif kind == "save" then
         local what = msg[3]
